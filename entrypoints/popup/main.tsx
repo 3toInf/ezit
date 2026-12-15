@@ -78,7 +78,7 @@ function Login({ retry, busy }: { retry: () => void; busy: boolean }) {
           <RefreshCw size={18} />
         </span>
       </div>
-      <h1>在 Chrome 中登录 GitHub</h1>
+      <h1>在当前浏览器中登录 GitHub</h1>
       <p>ezit 会使用当前浏览器的 GitHub 账号。登录后，重新打开插件即可管理动态目录。</p>
       <a className="primary full" target="_blank" rel="noreferrer" href="https://github.com/login">
         登录 GitHub <ArrowUpRight />

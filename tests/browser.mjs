@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { mkdtemp, rm } from 'node:fs/promises'
 import assert from 'node:assert/strict'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { defaults } from '../lib/model.ts'
 
 const path = resolve('.output/chrome-mv3')
 async function launch(profile, signedIn = false) {
@@ -129,6 +130,95 @@ async function launch(profile, signedIn = false) {
     throw e
   }
 }
+
+test('Vivaldi-style stacks dissolve at one tab and regroup on the next match', async (t) => {
+  const profile = await mkdtemp(tmpdir() + '/ezit-stacks-')
+  let app
+  t.after(async () => {
+    await app?.context.close()
+    await rm(profile, { recursive: true, force: true })
+  })
+  app = await launch(profile, true)
+  const { worker, send, wait, snapshot } = app
+  await send({ type: 'detect' })
+  // Reproduce Vivaldi 8.3's group API behavior in Chromium.
+  await worker.evaluate(() => {
+    const { tabs } = globalThis.browser?.runtime?.id ? browser : chrome
+    const group = tabs.group.bind(tabs)
+    const get = tabs.get.bind(tabs)
+    const remove = tabs.remove.bind(tabs)
+    tabs.group = async (options) => {
+      if (options.groupId == null && [options.tabIds].flat().length === 1) return 267657316
+      return group(options)
+    }
+    tabs.get = async (id) => ({ ...(await get(id)), groupId: -1 })
+    tabs.remove = async (ids) => {
+      await remove(ids)
+      for (const { id } of await chrome.tabGroups.query({})) {
+        const members = await tabs.query({ groupId: id })
+        if (members.length === 1) await tabs.ungroup(members[0].id)
+      }
+    }
+  })
+  const sync = async (rows) => {
+    await worker.evaluate((rows) => {
+      globalThis.rows = rows
+    }, rows)
+    const { folders } = await send({ type: 'refresh' })
+    assert.equal(folders[0].error, undefined)
+    assert.equal(folders[0].config.enabled, true)
+    return snapshot()
+  }
+  const {
+    folders: [folder],
+  } = await send({ type: 'save', config: defaults() })
+  const { id } = folder
+  assert.equal(folder.error, undefined)
+  const initial = await wait(
+    (s) => s.tabs.some((t) => t.title.includes('Change 3')),
+    'initial stack',
+  )
+  assert.equal(initial.groups[0].title, 'Pull Requests (3)')
+  const kept = initial.bindings[id].tabs[3]
+  // Upgrade from a failed sync with loose placeholders and no session IDs.
+  await worker.evaluate(async (ids) => {
+    await chrome.tabs.ungroup(ids)
+    const { state } = await chrome.storage.local.get('state')
+    delete state.folders[0].groupTitle
+    state.folders[0].error = 'No group with id: 267657316.'
+    await chrome.storage.local.set({ state })
+    await chrome.storage.session.clear()
+  }, Object.values(initial.bindings[id].tabs))
+  const recovered = await send({ type: 'detect' })
+  assert.equal(recovered.folders[0].error, undefined)
+  assert.deepEqual((await snapshot()).bindings[id].tabs, initial.bindings[id].tabs)
+  const single = await sync([3])
+  assert.equal(single.groups.length, 0)
+  assert.deepEqual(single.bindings[id].tabs, { 3: kept })
+  await worker.evaluate(() => chrome.storage.session.clear())
+  await send({ type: 'detect' })
+  const pair = await sync([3, 4])
+  assert.equal(pair.groups.length, 1)
+  assert.equal(pair.bindings[id].tabs[3], kept)
+  assert.deepEqual(
+    pair.tabs.filter((t) => t.groupId === pair.groups[0].id).map((t) => t.id),
+    [pair.bindings[id].tabs[4], kept],
+  )
+  await worker.evaluate(
+    (id) => (globalThis.browser ?? chrome).tabs.remove(id),
+    pair.bindings[id].tabs[4],
+  )
+  await wait((s) => s.folders[0].hidden.includes('4'), 'lost last stack member')
+  const empty = await sync([])
+  assert.equal(empty.groups.length, 0)
+  assert.equal(empty.tabs.filter((t) => t.url?.includes('/pr.html')).length, 1)
+  await send({ type: 'delete', id })
+  assert.ok(!(await snapshot()).tabs.some((t) => t.url?.includes('/pr.html')))
+  const fresh = await send({ type: 'save', config: defaults() })
+  assert.equal(fresh.folders[0].error, undefined)
+  assert.equal((await snapshot()).groups.length, 0)
+  assert.equal((await sync([1, 2])).groups[0].title, 'Pull Requests (2)')
+})
 
 test(
   'native groups, popup, lazy PR pages, sync errors, manual changes and restart',
