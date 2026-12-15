@@ -1,70 +1,130 @@
-# ezit · GitHub Live Folders
+# <img src="./public/mark.svg" width="32" height="32" alt=""> ezit · GitHub Live Folders
 
-ezit 0.2.0 会用当前浏览器配置中已登录的 GitHub.com 账号，在原生标签栏里维护可折叠的 PR 标签组。关闭扩展弹窗后仍会同步。每个目录有独立的筛选条件和刷新间隔。
+**English** · [简体中文](./README.zh-CN.md)
 
-## 安装和升级
+ezit is a browser extension that organizes open GitHub pull requests (PRs) into **Chrome tab groups** and **Vivaldi tab stacks**. Each folder has its own filters and refresh schedule. ezit syncs in the background using your existing GitHub.com session.
 
-1. 在桌面 Chrome 120+ 打开 `chrome://extensions`，或在桌面 Vivaldi 8.3+ 打开 `vivaldi://extensions`，开启「开发者模式」。
-2. 点「加载已解压的扩展程序」，选择项目里的 `.output/chrome-mv3` 或 ZIP 解压后含有 `manifest.json` 的目录。在 Linux 文件选择器中可用 Ctrl+H 显示隐藏目录。
-3. 如果已经安装 v0.1，请在原来的目录更新文件，再点原扩展卡片上的「重新加载」。保留原扩展 ID 才能沿用原有配置。卸载扩展会清除本地数据。
-4. 在同一个浏览器配置中登录 [GitHub](https://github.com/login)，打开 ezit 即可。未识别到账号时，检查扩展是否可以访问 github.com、站点登录是否有效及浏览器的 Cookie 限制，再点「重新检测」。
-5. 点「新建目录」，选择模板，调整规则后点「预览数量」，最后点「保存目录」。每条 PR 占一个标签位，大型团队建议先限定仓库。
-6. 水平和垂直标签栏都能使用。支持垂直标签页的 Chrome 可右键标签栏切换显示方向。
+Keep your own PRs in **My Pull Requests** and incoming review requests in **Needs Review**. Each match gets a local placeholder tab that loads GitHub only when you select it. If a PR stops matching, ezit leaves the opened page intact so you can finish a draft review.
 
-### Vivaldi 标签堆叠
+[Install](#install) · [Create a folder](#create-a-folder) · [Manage tabs](#manage-tabs) · [Privacy](#privacy) · [Troubleshooting](#troubleshooting) · [Development](#development)
 
-Vivaldi [从 8.3 起支持扩展分组接口](https://vivaldi.com/changelog-vivaldi-browser-8-3/)。请在设置中启用[标签堆叠](https://help.vivaldi.com/desktop/tabs/tab-stacks/)。同一目录有至少两条可见 PR 时会自动堆叠。只剩一条时显示为单个标签，空目录保留一个占位页。目录会继续同步，达到两条时自动重新堆叠。
+## Install
 
-如果旧版提示 `No group with id`，请在原路径更新扩展文件，重新加载扩展，然后打开 ezit，在目录的「更多操作」里点「同步」。已暂停的目录请点「恢复」。
+### 1. Build the extension
 
-## 配置目录
-
-- 模板有 Pull Requests、My Pull Requests、Needs Review、Team Review 和自定义目录。默认收录自己创建或直接请求自己评审的开放 PR，每 3 分钟同步。
-- 关联条件满足任意一项即可。组织、仓库和其他筛选条件同时生效。留空表示全部。组织与仓库支持搜索、多选、清空和手动添加，仓库使用 `owner/repo` 格式。
-- 建议列表来自 GitHub 设置页、已有目录和网页搜索。搜索只展示一页建议，也可能含有公开项目。若看不到自己的私有仓库，请检查 GitHub 当前身份及组织授权，或输入完整路径。
-- 可按最近更新、最近创建或仓库名称排序。GitHub 搜索页有时不返回 PR 更新时间。此时按 GitHub 返回的更新顺序排列，同一目录有多种关联条件时按各路结果的名次交错合并，不保证精确的跨条件时间顺序。
-- 预览显示匹配总量，标签组数字扣除手动隐藏的条目。不同目录可以收录同一条 PR。
-- 后台每分钟检查到期目录，浏览器休眠会延迟同步。GitHub 限流、页面改版、组织 SSO 警告、分页不一致或单项查询超过 1000 条时会保留原目录并提示原因。网页结构变化可能需要更新扩展。
-
-## 切换账号和标签管理
-
-- 扩展在启动、打开弹窗、访问 GitHub 和同步时检查当前身份。退出登录会暂停同步。再次登录同一账号后恢复，不需要单独绑定账号。
-- 切换账号时，旧账号的目录和隐藏记录在本机分开保存。插件收起旧的受管目录，已打开网页保留在组外。切换回旧账号后，已启用的目录会重新同步。
-- 原有 v0.1 配置归属原 GitHub 用户名。升级后会清除旧版会话凭据。迁移时利用 PR 地址匹配旧标签和隐藏记录。
-- 点击本地占位页后才打开对应的 GitHub 页面。PR 不再匹配或删除目录时，已打开的网页会移出组并保留，以保护未提交的评论。空目录保留一个本地空状态页。
-- 手动关闭或移出条目后，条目会隐藏到它退出筛选结果后再匹配，或在「更多操作」中点「恢复隐藏」。关闭整个标签组（含关闭最后一个标签）会暂停该目录。可以从弹窗恢复。
-- 每个目录在一个普通浏览器窗口维护。浏览器恢复会话时，扩展使用保存的组名配合占位页标识或 PR 地址识别原组。独立标签只按 ezit 占位页标识恢复。请通过弹窗修改组名和颜色，直接在浏览器重命名或复制标签组可能导致无法识别。
-
-## 隐私与权限
-
-- 唯一的站点权限为 `https://github.com/*`。浏览器正常携带 GitHub 网站登录会话，扩展不读取或保存 Cookie 值，不需要手动输入令牌，不使用独立服务器。扩展只请求网页，解析其数据，不执行远程代码。
-- 扩展通过 `alarms` 定时刷新，通过 `tabGroups` 管理标签组。账号名、目录设置、隐藏记录和上次匹配的 PR 元数据保存在 `storage.local`。当前账号标识、限流时间和标签映射保存在 `storage.session`。退出 GitHub 后本地缓存仍会保留。
-- Chrome 自身的历史记录、标签组同步及共享可能影响标题与网址的可见范围。请勿将含私有 PR 的标签组设为共享组。
-
-## 开发与测试
-
-使用 Node.js 24 和 npm。
+Use Git, Node.js 24 and npm. Run these commands in a terminal.
 
 ```sh
+git clone https://github.com/3toInf/ezit.git
+cd ezit
 npm ci
-npm run dev
-npm run typecheck
-npm test
 npm run build
-npm run zip
 ```
 
-构建目录为 `.output/chrome-mv3`，压缩包生成在 `.output/`。
+The build creates `.output/chrome-mv3/`. If you already have a packaged extension ZIP, extract it and use the directory containing `manifest.json` in the next step.
+
+### 2. Load it in your browser
+
+| Desktop browser | Extensions page        | Tab behavior                                                                                               |
+| --------------- | ---------------------- | ---------------------------------------------------------------------------------------------------------- |
+| Chrome 120+     | `chrome://extensions`  | A group can contain just one tab.                                                                          |
+| Vivaldi 8.3+    | `vivaldi://extensions` | Enable [Tab Stacking](https://help.vivaldi.com/desktop/tabs/tab-stacks/). A stack needs at least two tabs. |
+
+1. Open the extensions page, enable **Developer mode** and select **Load unpacked**.
+2. Select `.output/chrome-mv3/`. To show hidden folders, press **Ctrl+H** on Linux or **Cmd+Shift+.** on macOS.
+3. [Sign in to GitHub](https://github.com/login) in the same browser profile and open ezit from the extensions menu.
+
+### Upgrade
+
+Update the files in the same directory and click **Reload** on the extension card. Keeping the extension ID preserves your settings. Uninstalling clears local data. When upgrading from v0.1, ezit associates the existing folders with the original GitHub username and removes the old session token.
+
+## Create a folder
+
+The popup currently uses Simplified Chinese. The labels below match the buttons in the extension.
+
+1. Click **新建目录** (New folder) and choose a template.
+2. For a first folder, try **Needs Review**. Under **仓库** (Repositories), select a project or type its full `owner/repo` name. Click **完成** (Done).
+3. Click **预览数量** (Preview count). Each visible match uses one tab, so narrow the scope if the count is high.
+4. Click **保存目录** (Save folder). You can close the popup while ezit syncs.
+
+| Template            | Open PRs it includes                                                                                       |
+| ------------------- | ---------------------------------------------------------------------------------------------------------- |
+| Pull Requests       | PRs you opened or PRs awaiting your direct review                                                          |
+| My Pull Requests    | PRs you opened                                                                                             |
+| Needs Review        | PRs awaiting your review as an individual                                                                  |
+| Team Review         | PRs awaiting review by one of your teams                                                                   |
+| 自定义目录 (Custom) | PRs matching the relationships you choose, including assignments, mentions, past reviews and participation |
+
+### Filters and refresh
+
+- **Choose what to include.** A PR must match at least one selected relationship. By default, ezit includes drafts and excludes archived repositories.
+- **Set the scope.** Search for or enter one or more organizations and repositories. When you set both filters, PRs must satisfy both. Leave both blank to search all accessible projects.
+- **Compare counts.** A PR can appear in several folders, once per folder. The preview counts all matches. The group title excludes hidden PRs.
+- **Choose a sort order.** Sort by last update, creation date or repository. If GitHub omits update times, ezit interleaves results by their rank in each search. The combined order can differ from a chronological sort.
+- **Set the refresh interval.** Choose 1, 3, 5, 10, 15, 30 or 60 minutes. The default is 3 minutes. Once a minute, ezit checks which folders are due. Sync may be delayed while the browser sleeps.
+
+## Manage tabs
+
+Use **更多操作** (More actions) on a folder to sync, pause, resume, restore hidden PRs or delete the folder.
+
+| Action                                     | What happens                                                                                                                       |
+| ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
+| Close a PR tab or move it out of its group | The PR stays hidden until it stops matching and later matches again. Choose **恢复隐藏** (Restore hidden) to bring it back sooner. |
+| Close the group or its last tab            | Sync pauses for that folder. Choose **恢复** (Resume) to restart it.                                                               |
+| Leave one PR in a Vivaldi stack            | Vivaldi shows a standalone tab. Sync continues and the stack returns when a second PR matches.                                     |
+| Change filters so no PRs match             | An empty folder keeps one local placeholder.                                                                                       |
+| Delete a folder                            | ezit removes unused placeholders and leaves opened pages available outside the group.                                              |
+
+Each folder stays in one regular browser window and works with horizontal or vertical tabs. Rename or recolor it in ezit so the extension can recognize it after a restart. ezit uses the saved group name together with placeholder identifiers or matching PR URLs. It recovers standalone tabs only from its own placeholders.
+
+## Privacy
+
+The only site permission is `https://github.com/*`. ezit fetches and parses GitHub pages directly. Your browser handles authentication, so you do not need a personal access token. ezit does not read or store cookie values. It has no separate backend and runs no remote code.
+
+| Permission  | Purpose                                                                                                                                                    |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tabGroups` | Manage native tab groups and stacks                                                                                                                        |
+| `alarms`    | Schedule background refreshes                                                                                                                              |
+| `storage`   | Keep account names, folder settings, hidden PRs and cached PR metadata locally. Keep the active account, retry timing and tab mappings in session storage. |
+
+Signing out pauses sync and leaves the local cache in place. When you switch GitHub accounts, ezit keeps each account’s folders and hidden PRs separate. Switching back resumes enabled folders.
+
+Browser history, sync and sharing can expose PR titles or URLs. Keep groups containing private PRs unshared.
+
+## Troubleshooting
+
+| Symptom                                  | What to try                                                                                                                                                                                                       |
+| ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| ezit cannot detect your account          | Check your GitHub login, site access for `github.com` and browser cookie settings. Click **重新检测** (Check again).                                                                                              |
+| A repository is missing from suggestions | Suggestions come from GitHub settings, existing folders and one page of search results. Check organization access and single sign-on (SSO), then enter the full `owner/repo` manually.                            |
+| Vivaldi reports `No group with id`       | Update in place, reload the extension and choose **更多操作 → 同步** (Sync) or **恢复** (Resume). Check that [Vivaldi 8.3 or later](https://vivaldi.com/changelog-vivaldi-browser-8-3/) has Tab Stacking enabled. |
+| Sync keeps the previous results          | Check the folder warning. Narrow searches over 1,000 results, resolve SSO prompts or wait for rate limits to expire. Inconsistent pages or a GitHub layout change can also interrupt sync.                        |
+
+## Development
+
+Run these commands from the repository root after installing dependencies with `npm ci`.
+
+| Command             | Purpose                                               |
+| ------------------- | ----------------------------------------------------- |
+| `npm run dev`       | Start WXT in development mode                         |
+| `npm run typecheck` | Generate WXT types and run TypeScript checks          |
+| `npm test`          | Run unit tests                                        |
+| `npm run build`     | Build the unpacked extension in `.output/chrome-mv3/` |
+| `npm run zip`       | Build and package a ZIP in `.output/`                 |
+
+### Browser tests
 
 ```sh
 npx playwright install chromium
 npm run test:browser
-# 使用本机支持通过 CDP 加载扩展的 Chrome
+
+# Alternatively, use a local Chrome that supports loading extensions via CDP
 EZIT_CHROME=1 npm run test:browser
-# 可选，联网访问 GitHub 公开页面
+
+# Optional network check against public GitHub pages using local Chrome
 npm run test:live
 ```
 
-浏览器回归测试使用临时用户目录和模拟 GitHub 页面，真实操作弹窗、Chrome 标签组、定时器和本地存储。联网测试使用空白 Chrome 配置，核对未登录状态以及公开 PR 搜索页的格式。两者都不会使用个人浏览器配置。
+Browser tests use temporary profiles and simulated GitHub pages to exercise the popup, tabs, scheduling and storage. The live check uses a fresh, signed-out profile to verify account detection and the public PR search format.
 
-真实账号验收时，在 Chrome 中分别核对 [创建的 PR](https://github.com/pulls/created)、[待评审的 PR](https://github.com/pulls/review-requested)、私有仓库和团队请求。直接评审与团队评审在 ezit 中分开配置。切换账号前后检查目录隔离，再退出登录，确认同步暂停且已打开的评论草稿保留。
+For a manual check, compare [your PRs](https://github.com/pulls/created) and [review requests](https://github.com/pulls/review-requested) with the matching folders. Test direct and team reviews separately, then check private repositories, account switching and draft preservation.
