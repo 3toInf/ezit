@@ -1,0 +1,390 @@
+import { chromium } from 'playwright'
+import { test } from 'node:test'
+import { resolve } from 'node:path'
+import { tmpdir } from 'node:os'
+import { mkdtemp, rm } from 'node:fs/promises'
+import assert from 'node:assert/strict'
+import { setTimeout as sleep } from 'node:timers/promises'
+
+const path = resolve('.output/chrome-mv3')
+async function launch(profile, signedIn = false) {
+  const context = await chromium.launchPersistentContext(profile, {
+    channel: process.env.EZIT_CHROME ? 'chrome' : 'chromium',
+    headless: true,
+    ignoreDefaultArgs: ['--disable-extensions'],
+    args: process.env.EZIT_CHROME
+      ? ['--enable-unsafe-extension-debugging']
+      : [
+          '--disable-extensions-except=' + path,
+          '--load-extension=' + path,
+          '--enable-unsafe-extension-debugging',
+        ],
+    viewport: { width: 400, height: 600 },
+  })
+  try {
+    if (process.env.EZIT_CHROME) {
+      const cdp = await context.browser().newBrowserCDPSession()
+      const { id } = await cdp.send('Extensions.loadUnpacked', { path })
+      await context.pages()[0].goto('chrome-extension://' + id + '/popup.html')
+    }
+    const worker =
+      context.serviceWorkers()[0] ??
+      (await context.waitForEvent('serviceworker', { timeout: 6000 }))
+    const base = new URL(worker.url()).protocol + '//' + new URL(worker.url()).host
+    console.log('Browser', context.browser().version(), base)
+    await context.route('https://github.com/**', (r) =>
+      r.fulfill({ contentType: 'text/html', body: '<title>Mock PR</title><textarea></textarea>' }),
+    )
+    // Exercise the production HTML parser and account checks with a controlled web session.
+    await worker.evaluate((signedIn) => {
+      globalThis.queries = []
+      globalThis.account = signedIn ? 'octocat' : ''
+      globalThis.fetch = async (url, opts) => {
+        const { origin, pathname, searchParams } = new URL(url)
+        if (
+          origin !== 'https://github.com' ||
+          opts.credentials !== 'include' ||
+          new Headers(opts.headers).has('authorization')
+        )
+          throw new Error('Unexpected request')
+        const login = globalThis.mode === 'expired' ? '' : globalThis.account
+        const html = (body = '') =>
+          new Response('<meta name="user-login" content="' + login + '">' + body)
+        if (pathname === '/') return html()
+        if (pathname === '/settings/organizations' && globalThis.mode === 'limited')
+          return new Response('', { status: 429, headers: { 'retry-after': '75' } })
+        if (pathname === '/settings/organizations')
+          return html('<a href="/orgs/octo/people">octo</a>')
+        if (pathname === '/settings/repositories') return html('<a href="/octo/web">web</a>')
+        if (pathname !== '/search') throw new Error('Unexpected endpoint')
+        const type = searchParams.get('type')
+        if (type === 'pullrequests') queries.push(searchParams.get('q'))
+        if (globalThis.mode === 'offline') throw new Error('offline')
+        const results = [...(globalThis.rows ?? [1, 2, 3])].reverse().map((n) => ({
+          id: String(n),
+          number: n,
+          repo: { repository: { owner_login: 'octo', name: 'web' } },
+          state: 'open',
+          hl_title: (globalThis.prefix ?? 'Change ') + n,
+          created: new Date(9000 - n * 1000).toISOString(),
+        }))
+        const route = {
+          results,
+          logged_in: true,
+          type,
+          errors: [],
+          page: 1,
+          page_count: results.length ? 1 : 0,
+          result_count: results.length + (globalThis.mode === 'incomplete' ? 1 : 0),
+        }
+        return html(
+          '<script type="application/json" data-target="react-app.embeddedData">' +
+            JSON.stringify({ payload: { blackbirdSearchRoute: route } }) +
+            '</script>',
+        )
+      }
+    }, signedIn)
+    const page = context.pages()[0]
+    page.setDefaultTimeout(4000)
+    page.on('pageerror', (e) => console.error('Page error', e))
+    await page.goto(base + '/popup.html')
+    const snapshot = () =>
+      worker.evaluate(async () => {
+        const { state } = await chrome.storage.local.get('state')
+        const { bindings } = await chrome.storage.session.get('bindings')
+        const tabs = (await chrome.tabs.query({})).map(
+          ({ id, groupId, url, title, active, windowId }) => ({
+            id,
+            groupId,
+            url,
+            title,
+            active,
+            windowId,
+          }),
+        )
+        return {
+          folders: state?.folders ?? [],
+          bindings,
+          tabs,
+          groups: await chrome.tabGroups.query({}),
+        }
+      })
+    async function wait(predicate, desc) {
+      for (let i = 0; i < 60; i++) {
+        const state = await snapshot()
+        if (predicate(state)) return state
+        await sleep(80)
+      }
+      console.dir(await snapshot(), { depth: 4 })
+      throw new Error(desc)
+    }
+    const send = async (cmd) => {
+      const result = await page.evaluate((c) => chrome.runtime.sendMessage(c), cmd)
+      if (result?.error) throw new Error(result.error)
+      return result.data
+    }
+    return { context, page, worker, send, wait, snapshot, base }
+  } catch (e) {
+    await context.close()
+    throw e
+  }
+}
+
+test(
+  'native groups, popup, lazy PR pages, sync errors, manual changes and restart',
+  { timeout: 90000 },
+  async (t) => {
+    const profile = await mkdtemp(tmpdir() + '/ezit-test-')
+    let app
+    t.after(async () => {
+      await app?.context.close()
+      await rm(profile, { recursive: true, force: true })
+    })
+    app = await launch(profile)
+    const { page, worker, send, wait, snapshot, context } = app
+    const click = (text) => page.getByRole('button', { name: text, exact: true }).click()
+    const shot = async (name) => {
+      if (process.env.EZIT_SCREENSHOTS)
+        await page
+          .locator('body')
+          .screenshot({ path: process.env.EZIT_SCREENSHOTS + '/' + name + '.png' })
+    }
+    await page.getByRole('link', { name: '登录 GitHub' }).waitFor()
+    await shot('connect')
+    await worker.evaluate(() => {
+      globalThis.account = 'octocat'
+    })
+    const loginPage = await context.newPage()
+    await loginPage.goto('https://github.com/')
+    await page.getByText('@octocat').waitFor()
+    await loginPage.close()
+    await page.bringToFront()
+    await click('新建目录')
+    await shot('templates')
+    await page.getByRole('button', { name: /^Pull Requests/ }).click()
+    await click('选择组织')
+    await page.getByLabel('octo', { exact: true }).check()
+    await click('完成')
+    await click('选择仓库')
+    await page.getByLabel('octo/web', { exact: true }).check()
+    await shot('picker')
+    await click('完成')
+    await click('预览数量')
+    await page.getByText('匹配 3 条 PR').waitFor()
+    await shot('editor')
+    assert.ok(
+      await page.locator('.editor').evaluate((el) => el.scrollHeight <= el.clientHeight + 1),
+      'settings should fit the popup',
+    )
+    await click('保存目录')
+    await page.getByText('Pull Requests', { exact: true }).waitFor()
+    const state = await wait(
+      (s) => s.tabs.filter((t) => t.title.includes('Change')).length === 3,
+      'missing placeholders',
+    )
+    const folder = state.folders[0]
+    const { id, config } = folder
+    const binding = state.bindings[id]
+    assert.equal(state.groups[0].title, 'Pull Requests (3)')
+    assert.ok(state.tabs.every((t) => !t.url?.startsWith('https://github.com')))
+    assert.deepEqual(
+      state.tabs.filter((t) => t.groupId === binding.groupId).map((t) => t.id),
+      [binding.tabs[3], binding.tabs[2], binding.tabs[1]],
+    )
+    assert.ok(
+      !JSON.stringify(await worker.evaluate(() => chrome.storage.local.get(null))).includes('mock'),
+    )
+    assert.deepEqual(folder.config.orgs, ['octo'])
+    assert.deepEqual(folder.config.repos, ['octo/web'])
+    // Restore the old single-account state after session IDs are cleared.
+    await worker.evaluate(async () => {
+      await chrome.storage.session.clear()
+      await chrome.storage.session.set({ token: 'obsolete' })
+    })
+    await send({ type: 'detect' })
+    assert.equal((await snapshot()).groups.length, 1)
+    assert.deepEqual((await snapshot()).bindings[id], binding)
+    assert.deepEqual(await worker.evaluate(() => chrome.storage.session.get('token')), {})
+
+    // Exercise the real alarm event without waiting three minutes.
+    const alarm = await worker.evaluate(async () => {
+      const alarm = await chrome.alarms.get('ezit-sync')
+      const { state } = await chrome.storage.local.get('state')
+      state.folders[0].lastAttempt = 0
+      await chrome.storage.local.set({ state })
+      await chrome.alarms.create('ezit-sync', { when: Date.now() + 120, periodInMinutes: 1 })
+      return alarm
+    })
+    assert.ok(alarm)
+    await wait(
+      (s) => s.folders[0].lastSync > folder.lastSync && s.folders[0].lastAttempt > 0,
+      'alarm did not refresh',
+    )
+    await worker.evaluate((g) => chrome.tabGroups.update(g, { collapsed: true }), binding.groupId)
+    await worker.evaluate(() => {
+      globalThis.prefix = 'Edited '
+      globalThis.rows = [2, 3, 4]
+    })
+    await send({ type: 'refresh' })
+    const changed = await wait(
+      (s) => s.tabs.filter((t) => t.title.includes('Edited')).length === 3,
+      'title refresh',
+    )
+    assert.equal(changed.groups[0].collapsed, true)
+    assert.equal(changed.groups[0].id, binding.groupId)
+    assert.equal(
+      changed.tabs.some((t) => t.id === binding.tabs[1]),
+      false,
+    )
+    assert.equal(
+      changed.tabs.filter((t) => t.groupId === binding.groupId)[0].id,
+      changed.bindings[id].tabs[4],
+    )
+    for (const mode of ['offline', 'incomplete']) {
+      await worker.evaluate((mode) => {
+        globalThis.mode = mode
+        globalThis.rows = []
+      }, mode)
+      const out = await send({ type: 'refresh' })
+      assert.ok(out.folders[0].error)
+      assert.deepEqual((await snapshot()).bindings, changed.bindings)
+    }
+    await worker.evaluate((tab) => {
+      globalThis.mode = 'ok'
+      globalThis.rows = [2, 3, 4]
+      return chrome.tabs.update(tab, { active: true })
+    }, binding.tabs[2])
+    await wait((s) => s.tabs.some((t) => t.title === 'Mock PR'), 'activation')
+    const pr = context.pages().find((p) => p.url().endsWith('/pull/2'))
+    await pr.locator('textarea').fill('pending review')
+    await worker.evaluate(() => {
+      globalThis.rows = [3, 4]
+    })
+    await send({ type: 'refresh' })
+    assert.equal((await snapshot()).tabs.find((t) => t.id === binding.tabs[2]).groupId, -1)
+    assert.equal(await pr.locator('textarea').inputValue(), 'pending review')
+    await page.bringToFront()
+    await worker.evaluate((tab) => chrome.tabs.remove(tab), binding.tabs[3])
+    await wait((s) => s.folders[0].hidden.includes('3'), 'manual close')
+    await send({ type: 'refresh' })
+    assert.equal((await snapshot()).bindings[id].tabs[3], undefined)
+    await send({ type: 'restore', id })
+    const restored = (await snapshot()).bindings[id].tabs[3]
+    await worker.evaluate((tab) => chrome.tabs.ungroup(tab), restored)
+    await wait((s) => s.folders[0].hidden.includes('3'), 'manual move')
+    // An unrelated group containing a moved placeholder must not be taken over on reconnect.
+    const ordinary = await worker.evaluate(async (tab) => {
+      const group = await chrome.tabs.group({ tabIds: tab })
+      await chrome.tabGroups.update(group, { title: 'My own group' })
+      await chrome.storage.session.clear()
+      return group
+    }, restored)
+    await send({ type: 'detect' })
+    assert.equal((await snapshot()).bindings[id].groupId, binding.groupId)
+    assert.equal((await snapshot()).tabs.find((t) => t.id === restored).groupId, ordinary)
+    await worker.evaluate((tab) => chrome.tabs.remove(tab), restored)
+    await worker.evaluate(() => {
+      globalThis.rows = []
+    })
+    await send({ type: 'refresh' })
+    const empty = await wait((s) => s.tabs.some((t) => t.title === '暂无匹配的 PR'), 'empty group')
+    assert.equal(empty.groups[0].id, binding.groupId)
+    assert.deepEqual(empty.folders[0].hidden, [])
+    await worker.evaluate(() => {
+      globalThis.rows = [3, 4]
+    })
+    await send({ type: 'refresh' })
+    await send({
+      type: 'save',
+      id,
+      config: { ...config, name: 'My PRs', color: 'green', sort: 'created' },
+    })
+    const edited = await snapshot()
+    assert.equal(edited.groups[0].id, binding.groupId)
+    assert.equal(edited.groups[0].title, 'My PRs (2)')
+    assert.equal(edited.groups[0].color, 'green')
+    assert.deepEqual(
+      edited.tabs.filter((tab) => tab.groupId === binding.groupId).map((t) => t.id),
+      [edited.bindings[id].tabs[3], edited.bindings[id].tabs[4]],
+    )
+    const win = await worker.evaluate(() => chrome.windows.create({ focused: true }))
+    await send({
+      type: 'save',
+      config: { ...config, name: 'Review', color: 'orange', include: ['user-review-requested'] },
+    })
+    const two = await snapshot()
+    assert.equal(two.groups.length, 2)
+    assert.equal(two.groups.find((g) => g.title === 'Review (2)').windowId, win.id)
+    assert.notEqual(two.groups[0].windowId, two.groups[1].windowId)
+    const second = two.folders[1].id
+    await worker.evaluate(() => {
+      globalThis.queries = []
+    })
+    await send({ type: 'refresh' })
+    assert.equal(await worker.evaluate(() => queries.length), 2)
+    await page.bringToFront()
+    await shot('folders')
+    await send({ type: 'pause', id })
+    await worker.evaluate(() => {
+      globalThis.rows = [4]
+    })
+    await send({ type: 'refresh' })
+    assert.equal((await snapshot()).folders[0].items.length, 2)
+    await send({ type: 'resume', id })
+    assert.equal((await snapshot()).folders[0].items.length, 1)
+    await worker.evaluate(
+      (tabs) => chrome.tabs.remove(tabs),
+      Object.values((await snapshot()).bindings[second].tabs),
+    )
+    await wait((s) => !s.folders[1].config.enabled, 'manual group close')
+    await send({ type: 'delete', id: second })
+    await worker.evaluate(() => {
+      globalThis.mode = 'limited'
+    })
+    await assert.rejects(send({ type: 'choices', kind: 'orgs', term: '', orgs: [] }), /限流/)
+    assert.ok((await send({ type: 'read' })).retryAt > Date.now())
+    await worker.evaluate(async () => {
+      globalThis.mode = 'ok'
+      await chrome.storage.session.remove('retryAt')
+      globalThis.account = 'alice'
+    })
+    const switched = await send({ type: 'detect' })
+    assert.equal(switched.login, 'alice')
+    assert.deepEqual(switched.folders, [])
+    assert.equal((await snapshot()).groups.length, 0)
+    assert.equal(await pr.locator('textarea').inputValue(), 'pending review')
+    await worker.evaluate(() => {
+      globalThis.account = 'octocat'
+    })
+    const restoredAccount = await send({ type: 'detect' })
+    assert.equal(restoredAccount.folders[0].id, id)
+    assert.equal((await snapshot()).groups.length, 1)
+    await worker.evaluate(() => {
+      globalThis.mode = 'expired'
+    })
+    const expired = await send({ type: 'refresh' })
+    assert.equal(expired.connected, false)
+    assert.equal((await snapshot()).groups.length, 1)
+    await context.close()
+
+    app = await launch(profile, true)
+    const cold = await app.send({ type: 'detect' })
+    assert.equal(cold.connected, true)
+    assert.equal(cold.folders[0].id, id)
+    await app.send({ type: 'refresh' })
+    const reboot = await app.wait(
+      (s) => s.groups.length === 1 && s.tabs.filter((t) => t.title.includes('Change')).length === 3,
+      'restart',
+    )
+    await app.worker.evaluate(
+      (tab) => chrome.tabs.update(tab, { active: true }),
+      reboot.bindings[id].tabs[1],
+    )
+    await app.wait((s) => s.tabs.some((t) => t.title === 'Mock PR'), 'activate after restart')
+    await app.send({ type: 'delete', id })
+    const last = await app.snapshot()
+    assert.equal(last.groups.length, 0)
+    assert.ok(last.tabs.some((t) => t.title === 'Mock PR' && t.groupId === -1))
+    assert.ok(!last.tabs.some((t) => t.url?.includes('/pr.html')))
+  },
+)
