@@ -69,6 +69,7 @@ export interface Folder {
   lastAttempt?: number
   error?: string
   groupTitle?: string
+  singleKey?: string
 }
 export interface State {
   login?: string

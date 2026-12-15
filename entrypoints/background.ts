@@ -86,6 +86,7 @@ async function detect(ctx: Context) {
         await recover(folder, session.bindings)
         await removeFolder(folder, session.bindings)
         delete folder.groupTitle
+        delete folder.singleKey
       }
       accounts['@' + state.login.toLowerCase()] = state.folders
       const key = '@' + login.toLowerCase()
