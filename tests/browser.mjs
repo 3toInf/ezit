@@ -131,7 +131,7 @@ async function launch(profile, signedIn = false) {
   }
 }
 
-test('Vivaldi-style stacks dissolve at one tab and regroup on the next match', async (t) => {
+async function launchWithVivaldiMocks(t, rows = [], metadata = true) {
   const profile = await mkdtemp(tmpdir() + '/ezit-stacks-')
   let app
   t.after(async () => {
@@ -139,27 +139,35 @@ test('Vivaldi-style stacks dissolve at one tab and regroup on the next match', a
     await rm(profile, { recursive: true, force: true })
   })
   app = await launch(profile, true)
-  const { worker, send, wait, snapshot } = app
+  const { worker, send, snapshot } = app
   await send({ type: 'detect' })
   // Reproduce Vivaldi 8.3's group API behavior in Chromium.
-  await worker.evaluate(() => {
-    const { tabs } = globalThis.browser?.runtime?.id ? browser : chrome
-    const group = tabs.group.bind(tabs)
-    const get = tabs.get.bind(tabs)
-    const remove = tabs.remove.bind(tabs)
-    tabs.group = async (options) => {
-      if (options.groupId == null && [options.tabIds].flat().length === 1) return 267657316
-      return group(options)
-    }
-    tabs.get = async (id) => ({ ...(await get(id)), groupId: -1 })
-    tabs.remove = async (ids) => {
-      await remove(ids)
-      for (const { id } of await chrome.tabGroups.query({})) {
-        const members = await tabs.query({ groupId: id })
-        if (members.length === 1) await tabs.ungroup(members[0].id)
+  await worker.evaluate(
+    ({ rows, metadata }) => {
+      globalThis.rows = rows
+      const { tabs, windows } = globalThis.browser?.runtime?.id ? browser : chrome
+      if (metadata) {
+        const getWindow = windows.get.bind(windows)
+        windows.get = async (id) => ({ ...(await getWindow(id)), vivExtData: '{}' })
       }
-    }
-  })
+      const group = tabs.group.bind(tabs)
+      const get = tabs.get.bind(tabs)
+      const remove = tabs.remove.bind(tabs)
+      tabs.group = async (options) => {
+        if (options.groupId == null && [options.tabIds].flat().length === 1) return 267657316
+        return group(options)
+      }
+      tabs.get = async (id) => ({ ...(await get(id)), groupId: -1 })
+      tabs.remove = async (ids) => {
+        await remove(ids)
+        for (const { id } of await chrome.tabGroups.query({})) {
+          const members = await tabs.query({ groupId: id })
+          if (members.length === 1) await tabs.ungroup(members[0].id)
+        }
+      }
+    },
+    { rows, metadata },
+  )
   const sync = async (rows) => {
     await worker.evaluate((rows) => {
       globalThis.rows = rows
@@ -169,6 +177,12 @@ test('Vivaldi-style stacks dissolve at one tab and regroup on the next match', a
     assert.equal(folders[0].config.enabled, true)
     return snapshot()
   }
+  return { ...app, sync }
+}
+
+test('Vivaldi keeps the same stack across two, one and zero visible PRs', async (t) => {
+  const app = await launchWithVivaldiMocks(t, [1, 2, 3])
+  const { worker, send, wait, snapshot, sync } = app
   const {
     folders: [folder],
   } = await send({ type: 'save', config: defaults() })
@@ -192,32 +206,239 @@ test('Vivaldi-style stacks dissolve at one tab and regroup on the next match', a
   const recovered = await send({ type: 'detect' })
   assert.equal(recovered.folders[0].error, undefined)
   assert.deepEqual((await snapshot()).bindings[id].tabs, initial.bindings[id].tabs)
+  const start = await sync([2, 3])
+  const groupId = start.groups[0].id
+  await worker.evaluate((id) => chrome.tabGroups.update(id, { collapsed: true }), groupId)
   const single = await sync([3])
-  assert.equal(single.groups.length, 0)
-  assert.deepEqual(single.bindings[id].tabs, { 3: kept })
+  assert.equal(single.groups.length, 1)
+  assert.equal(single.groups[0].id, groupId)
+  assert.equal(single.groups[0].collapsed, true)
+  assert.equal(single.groups[0].title, 'Pull Requests (1)')
+  assert.equal(single.bindings[id].tabs[3], kept)
+  const singleTabs = single.tabs.filter((t) => t.groupId === single.groups[0].id)
+  assert.equal(singleTabs.length, 2)
+  const overview = singleTabs.find((t) => t.id !== kept)
+  assert.ok(overview.url?.startsWith(app.base + '/pr.html#' + id + '/'))
+  await wait(
+    (s) => s.tabs.some((t) => t.id === overview.id && t.title.includes('Pull Requests')),
+    'missing folder name',
+  )
   await worker.evaluate(() => chrome.storage.session.clear())
   await send({ type: 'detect' })
+  const restarted = await snapshot()
+  assert.equal(restarted.groups.length, 1)
+  assert.equal(restarted.groups[0].title, 'Pull Requests (1)')
+  assert.deepEqual(restarted.bindings[id], single.bindings[id])
+  assert.equal(restarted.tabs.filter((t) => t.url?.includes('/pr.html')).length, 2)
+  const empty = await sync([])
+  assert.equal(empty.groups[0].id, groupId)
+  assert.equal(empty.groups[0].title, 'Pull Requests (0)')
+  assert.equal(empty.bindings[id].tabs.folder, overview.id)
+  assert.deepEqual(
+    empty.tabs.filter((t) => t.groupId === groupId).map((t) => t.id),
+    [overview.id, empty.bindings[id].tabs.empty],
+  )
+  const back = await sync([3])
+  assert.equal(back.groups[0].id, groupId)
+  assert.equal(back.bindings[id].tabs.folder, overview.id)
+  assert.ok(!back.tabs.some((t) => t.id === empty.bindings[id].tabs.empty))
   const pair = await sync([3, 4])
   assert.equal(pair.groups.length, 1)
-  assert.equal(pair.bindings[id].tabs[3], kept)
+  assert.equal(pair.groups[0].id, groupId)
+  assert.equal(pair.groups[0].collapsed, true)
+  assert.equal(pair.groups[0].color, start.groups[0].color)
+  assert.equal(
+    pair.tabs.findIndex((t) => t.groupId === groupId),
+    start.tabs.findIndex((t) => t.groupId === groupId),
+  )
+  assert.ok(!pair.tabs.some((t) => t.id === overview.id))
   assert.deepEqual(
     pair.tabs.filter((t) => t.groupId === pair.groups[0].id).map((t) => t.id),
-    [pair.bindings[id].tabs[4], kept],
+    [pair.bindings[id].tabs[4], back.bindings[id].tabs[3]],
   )
   await worker.evaluate(
     (id) => (globalThis.browser ?? chrome).tabs.remove(id),
     pair.bindings[id].tabs[4],
   )
-  await wait((s) => s.folders[0].hidden.includes('4'), 'lost last stack member')
-  const empty = await sync([])
-  assert.equal(empty.groups.length, 0)
-  assert.equal(empty.tabs.filter((t) => t.url?.includes('/pr.html')).length, 1)
+  await wait(
+    (s) => s.folders[0].hidden.includes('4') && s.groups[0]?.title === 'Pull Requests (1)',
+    'missing stack after manual close',
+  )
+  await sync([])
   await send({ type: 'delete', id })
   assert.ok(!(await snapshot()).tabs.some((t) => t.url?.includes('/pr.html')))
+})
+
+test('Vivaldi restores empty stacks and replaces individual helpers until the whole stack closes', async (t) => {
+  const app = await launchWithVivaldiMocks(t)
+  const { worker, send, wait, snapshot, sync } = app
   const fresh = await send({ type: 'save', config: defaults() })
   assert.equal(fresh.folders[0].error, undefined)
+  const { id } = fresh.folders[0]
+  const empty = await wait((s) => s.tabs.some((t) => t.title === '暂无匹配的 PR'), 'empty page')
+  assert.equal(empty.groups.length, 1)
+  assert.equal(empty.groups[0].title, 'Pull Requests (0)')
+  assert.equal(empty.tabs.filter((t) => t.groupId === empty.groups[0].id).length, 2)
+  await worker.evaluate(() => chrome.storage.session.clear())
+  await send({ type: 'detect' })
+  const recovered = await snapshot()
+  assert.deepEqual(recovered.bindings[id], empty.bindings[id])
+  assert.equal(recovered.tabs.filter((t) => t.url?.includes('/pr.html')).length, 2)
+  // Session restore may bring back local tabs before their old stack.
+  await worker.evaluate(async (ids) => {
+    await chrome.storage.session.clear()
+    await chrome.tabs.ungroup(ids)
+  }, Object.values(empty.bindings[id].tabs))
+  await send({ type: 'detect' })
+  const regrouped = await snapshot()
+  assert.equal(regrouped.groups.length, 1)
+  assert.deepEqual(regrouped.bindings[id].tabs, empty.bindings[id].tabs)
+  assert.equal(regrouped.tabs.filter((t) => t.url?.includes('/pr.html')).length, 2)
+  const close = (id) =>
+    worker.evaluate((tab) => (globalThis.browser ?? chrome).tabs.remove(tab), id)
+  await close(empty.bindings[id].tabs.empty)
+  await wait(
+    (s) =>
+      s.groups.length === 1 &&
+      s.bindings[id]?.tabs.empty &&
+      s.bindings[id].tabs.empty !== empty.bindings[id].tabs.empty,
+    'replace empty page',
+  )
+  const one = await sync([1])
+  assert.equal(one.groups[0]?.title, 'Pull Requests (1)')
+  assert.equal(one.tabs.filter((t) => t.groupId === one.groups[0].id).length, 2)
+  const onlyPR = one.bindings[id].tabs[1]
+  await close(one.bindings[id].tabs.folder)
+  const repaired = await wait(
+    (s) =>
+      s.groups.length === 1 &&
+      s.bindings[id]?.tabs.folder &&
+      s.bindings[id].tabs.folder !== one.bindings[id].tabs.folder,
+    'replace overview',
+  )
+  assert.equal(repaired.bindings[id].tabs[1], onlyPR)
+  assert.deepEqual(repaired.folders[0].hidden, [])
+  await close(onlyPR)
+  const hidden = await wait(
+    (s) =>
+      s.groups[0]?.title === 'Pull Requests (0)' && s.tabs.some((t) => t.title === '没有可见的 PR'),
+    'all PRs hidden',
+  )
+  assert.deepEqual(hidden.folders[0].hidden, ['1'])
+  const overview = app.context.pages().find((p) => p.url().endsWith('#' + id + '/folder'))
+  await overview.getByText(/可见 0 .*已隐藏 1 .*上次同步/).waitFor({ timeout: 3000 })
+  await close(Object.values(hidden.bindings[id].tabs))
+  await wait((s) => !s.folders[0].config.enabled, 'closing stack pauses the folder')
+  await send({ type: 'refresh' })
   assert.equal((await snapshot()).groups.length, 0)
+})
+
+test('Vivaldi without window metadata keeps the original stack on its first shrink', async (t) => {
+  const { send, snapshot, sync } = await launchWithVivaldiMocks(t, [1, 2], false)
+  await send({ type: 'save', config: defaults() })
+  const initial = await snapshot()
+  const one = await sync([1])
+  assert.equal(one.groups[0].id, initial.groups[0].id)
+  assert.equal(one.groups[0].title, 'Pull Requests (1)')
+})
+
+test('Vivaldi without window metadata upgrades standalone placeholders and preserves drafts', async (t) => {
+  const app = await launchWithVivaldiMocks(t, [], false)
+  const { worker, send, wait, snapshot, sync } = app
+  const {
+    folders: [folder],
+  } = await send({ type: 'save', config: defaults() })
+  const freshId = folder.id
+  const empty = await snapshot()
+  assert.equal(empty.groups[0]?.title, 'Pull Requests (0)')
+  const one = await sync([1])
+  const onlyPR = one.bindings[freshId].tabs[1]
+  // The previous release saved a single PR as an ungrouped placeholder.
+  await worker.evaluate(async (overview) => {
+    await (globalThis.browser ?? chrome).tabs.remove(overview)
+    const { state } = await chrome.storage.local.get('state')
+    delete state.folders[0].groupTitle
+    state.folders[0].singleKey = '1'
+    await chrome.storage.local.set({ state })
+    await chrome.storage.session.clear()
+  }, one.bindings[freshId].tabs.folder)
+  await send({ type: 'detect' })
+  const upgraded = await snapshot()
+  assert.equal(upgraded.groups[0]?.title, 'Pull Requests (1)')
+  assert.equal(upgraded.bindings[freshId].tabs[1], onlyPR)
+  assert.equal(upgraded.tabs.filter((t) => t.url?.includes('/pr.html')).length, 2)
+  await worker.evaluate((tab) => chrome.tabs.update(tab, { active: true }), onlyPR)
+  await wait(
+    (s) => s.tabs.some((t) => t.id === onlyPR && t.title === 'Mock PR'),
+    'open the only PR',
+  )
+  const pr = app.context.pages().find((p) => p.url().endsWith('/pull/1'))
+  await pr.locator('textarea').fill('pending review')
+  await worker.evaluate(() => chrome.storage.session.clear())
+  await send({ type: 'detect' })
+  assert.equal((await snapshot()).bindings[freshId].tabs[1], onlyPR)
   assert.equal((await sync([1, 2])).groups[0].title, 'Pull Requests (2)')
+  assert.equal(await pr.locator('textarea').inputValue(), 'pending review')
+  const cleared = await sync([])
+  assert.equal(cleared.groups[0].title, 'Pull Requests (0)')
+  assert.equal(cleared.tabs.find((t) => t.id === onlyPR).groupId, -1)
+  assert.equal(await pr.locator('textarea').inputValue(), 'pending review')
+})
+
+test('a failed stack addition leaves existing tabs intact for retry', async (t) => {
+  const { worker, send, snapshot, sync } = await launchWithVivaldiMocks(t, [1, 2])
+  const {
+    folders: [folder],
+  } = await send({ type: 'save', config: defaults() })
+  const start = await snapshot()
+  await worker.evaluate(() => {
+    globalThis.rows = [1]
+    const { tabs } = globalThis.browser ?? chrome
+    const group = tabs.group
+    tabs.group = async (options) => {
+      tabs.group = group
+      return options.groupId
+    }
+  })
+  const failed = await send({ type: 'refresh' })
+  assert.ok(failed.folders[0].error)
+  const after = await snapshot()
+  assert.deepEqual(
+    after.tabs.map((t) => t.id),
+    start.tabs.map((t) => t.id),
+  )
+  assert.deepEqual(after.bindings[folder.id], start.bindings[folder.id])
+  const retried = await sync([1])
+  assert.equal(retried.groups[0].id, start.groups[0].id)
+  assert.equal(retried.groups[0].title, 'Pull Requests (1)')
+})
+
+test('Vivaldi leaves paused and shared stacks alone after session recovery', async (t) => {
+  const { worker, send, snapshot } = await launchWithVivaldiMocks(t)
+  const {
+    folders: [{ id }],
+  } = await send({ type: 'save', config: defaults() })
+  const initial = await snapshot()
+  await send({ type: 'pause', id })
+  await worker.evaluate(async () => {
+    globalThis.rows = [1, 2]
+    await chrome.storage.session.clear()
+  })
+  await send({ type: 'detect' })
+  assert.deepEqual((await snapshot()).groups, initial.groups)
+  await worker.evaluate(() => {
+    const { tabGroups } = globalThis.browser ?? chrome
+    const query = tabGroups.query.bind(tabGroups)
+    tabGroups.query = async (options) => (await query(options)).map((g) => ({ ...g, shared: true }))
+  })
+  await send({ type: 'resume', id })
+  const shared = await snapshot()
+  assert.equal(shared.folders[0].config.enabled, false)
+  assert.equal(shared.groups.length, 1)
+  assert.deepEqual(
+    shared.tabs.map((t) => t.id),
+    initial.tabs.map((t) => t.id),
+  )
 })
 
 test(
@@ -379,6 +600,7 @@ test(
     await send({ type: 'refresh' })
     const empty = await wait((s) => s.tabs.some((t) => t.title === '暂无匹配的 PR'), 'empty group')
     assert.equal(empty.groups[0].id, binding.groupId)
+    assert.equal(empty.tabs.filter((t) => t.groupId === binding.groupId).length, 1)
     assert.deepEqual(empty.folders[0].hidden, [])
     await worker.evaluate(() => {
       globalThis.rows = [3, 4]
@@ -421,7 +643,9 @@ test(
     await send({ type: 'refresh' })
     assert.equal((await snapshot()).folders[0].items.length, 2)
     await send({ type: 'resume', id })
-    assert.equal((await snapshot()).folders[0].items.length, 1)
+    const one = await snapshot()
+    assert.equal(one.folders[0].items.length, 1)
+    assert.equal(one.tabs.filter((t) => t.groupId === one.bindings[id].groupId).length, 1)
     await worker.evaluate(
       (tabs) => chrome.tabs.remove(tabs),
       Object.values((await snapshot()).bindings[second].tabs),

@@ -1,13 +1,34 @@
 import { browser, type Browser } from 'wxt/browser'
-import { visible, type Folder } from './model.ts'
+import { overviewKey, visible, type Folder } from './model.ts'
 
 type Tab = Browser.tabs.Tab
 export type Binding = { groupId: number; tabs: Record<string, number> }
 export type Bindings = Record<string, Binding>
 export const emptyKey = 'empty'
+const isFolderPage = (key: string) => key === emptyKey || key === overviewKey
 const ungrouped = browser.tabGroups.TAB_GROUP_ID_NONE
 const placeholder = (id: string, key: string) =>
   browser.runtime.getURL('/pr.html') + '#' + id + '/' + key
+
+// Cache this browser capability only for the lifetime of the worker.
+let needsPair: boolean | undefined
+async function requiresPair(windowId: number, binding: Binding) {
+  if (binding.tabs[overviewKey] != null || 'vivExtData' in (await browser.windows.get(windowId)))
+    return true
+  // If metadata is missing, check for Vivaldi's discrepancy between tabs.get
+  // and real membership before shrinking an existing stack.
+  const [id] = Object.values(binding.tabs)
+  if (id == null || binding.groupId === ungrouped) return false
+  return (
+    (await browser.tabs.get(id)).groupId === ungrouped &&
+    (await browser.tabs.query({ groupId: binding.groupId })).some((tab) => tab.id === id)
+  )
+}
+
+function folderTabs(prIds: string[], pair = false) {
+  if (!prIds.length) return pair ? [overviewKey, emptyKey] : [emptyKey]
+  return pair && prIds.length === 1 ? [...prIds, overviewKey] : prIds
+}
 
 // Older builds saved the ID returned by Vivaldi even when it made no stack.
 const failedGroup = (folder: Folder) => folder.error?.startsWith('No group with id:')
@@ -26,39 +47,22 @@ function keyFor(tab: Tab, folder: Folder) {
   )?.id
 }
 
+function pauseShared(folder: Folder, bindings: Bindings) {
+  delete bindings[folder.id]
+  folder.config.enabled = false
+  folder.error = '已停止向共享标签组添加 PR'
+}
+
 // Session IDs expire when Chrome restarts. Require an extension page or a unique
 // match of the saved group label and PR URLs. Never adopt a group by name alone.
 export async function recover(folder: Folder, bindings: Bindings) {
   if (bindings[folder.id]) return
   if (!folder.groupTitle && !folder.singleKey && !failedGroup(folder)) return
   const tabs = await browser.tabs.query({ windowType: 'normal' })
-  if (folder.singleKey || failedGroup(folder)) {
-    // A failed first sync can leave multiple placeholders. Only reuse exact
-    // local URLs in one window, never an ungrouped GitHub page.
-    const keys = folder.singleKey ? [folder.singleKey] : visible(folder).map((p) => p.id)
-    if (!keys.length) keys.push(emptyKey)
-    const urls = new Map(keys.map((key) => [placeholder(folder.id, key), key]))
-    const standalone: Binding = { groupId: ungrouped, tabs: {} }
-    let windowId: number | undefined
-    for (const tab of tabs) {
-      if (tab.groupId !== ungrouped || tab.id == null) continue
-      const key = urls.get(tab.pendingUrl || tab.url || '')
-      if (!key) continue
-      windowId ??= tab.windowId
-      if (tab.windowId === windowId) standalone.tabs[key] ??= tab.id
-    }
-    if (windowId != null) {
-      bindings[folder.id] = standalone
-      return
-    }
-  }
-  if (!folder.groupTitle) return
-  const groups = await browser.tabGroups.query({})
+  const groups = folder.groupTitle ? await browser.tabGroups.query({}) : []
   const candidates = groups.filter(
     (g) =>
-      !g.shared &&
-      g.title === folder.groupTitle &&
-      !Object.values(bindings).some((b) => b.groupId === g.id),
+      g.title === folder.groupTitle && !Object.values(bindings).some((b) => b.groupId === g.id),
   )
   const marked = candidates.filter((g) =>
     tabs.some(
@@ -73,8 +77,28 @@ export async function recover(folder: Folder, bindings: Bindings) {
           tabs.some((t) => t.groupId === g.id && keyFor(t, folder)),
       )
   if (matches.length > 1) throw new Error('找到多个相似的标签组，请移除多余的副本后重试')
-  if (!matches.length) return
-  const groupId = matches[0]!.id
+  if (!matches.length) {
+    // A restart or a failed first sync can restore placeholders without a
+    // stack. Only reuse exact local URLs in one window, never loose GitHub tabs.
+    const keys = folder.singleKey
+      ? [folder.singleKey]
+      : [overviewKey, emptyKey, ...visible(folder).map((p) => p.id)]
+    const urls = new Map(keys.map((key) => [placeholder(folder.id, key), key]))
+    const standalone: Binding = { groupId: ungrouped, tabs: {} }
+    let windowId: number | undefined
+    for (const tab of tabs) {
+      if (tab.groupId !== ungrouped || tab.id == null) continue
+      const key = urls.get(tab.pendingUrl || tab.url || '')
+      if (!key) continue
+      windowId ??= tab.windowId
+      if (tab.windowId === windowId) standalone.tabs[key] ??= tab.id
+    }
+    if (windowId != null) bindings[folder.id] = standalone
+    return
+  }
+  const group = matches[0]!
+  if (group.shared) return pauseShared(folder, bindings)
+  const groupId = group.id
   const binding: Binding = { groupId, tabs: {} }
   for (const t of tabs.filter((t) => t.groupId === groupId)) {
     const key = keyFor(t, folder)
@@ -82,7 +106,7 @@ export async function recover(folder: Folder, bindings: Bindings) {
       key &&
       !folder.hidden.includes(key) &&
       t.id != null &&
-      (key === emptyKey || /^(?:web-)?\d+$/.test(key))
+      (isFolderPage(key) || /^(?:web-)?\d+$/.test(key))
     )
       binding.tabs[key] ??= t.id
   }
@@ -112,8 +136,8 @@ export async function observe(folder: Folder, bindings: Bindings) {
     }
   }
   if (!group) {
-    // Vivaldi dissolves a stack when only one tab remains. Keep tracking
-    // that exact tab, so a future sync can stack it with new results.
+    // Vivaldi dissolves a stack when only one tab remains. Reuse that exact
+    // tab when rebuilding the pair after a manual close.
     const remaining = tabs.filter(
       (t) => t.groupId === ungrouped && t.id != null && ids.includes(t.id),
     )
@@ -128,16 +152,14 @@ export async function observe(folder: Folder, bindings: Bindings) {
     binding.groupId = ungrouped
   }
   if (group?.shared) {
-    delete bindings[folder.id]
-    folder.config.enabled = false
-    folder.error = '已停止向共享标签组添加 PR'
+    pauseShared(folder, bindings)
     return true
   }
   for (const [key, id] of Object.entries(binding.tabs)) {
     if (!tabs.some((t) => t.id === id && t.groupId === binding.groupId)) {
       changed = true
       delete binding.tabs[key]
-      if (key !== emptyKey && !folder.hidden.includes(key)) folder.hidden.push(key)
+      if (!isFolderPage(key) && !folder.hidden.includes(key)) folder.hidden.push(key)
     }
   }
   return changed
@@ -158,7 +180,7 @@ async function release(folder: Folder, binding: Binding, keys: string[]) {
     if (
       tab.url === placeholder(folder.id, key) &&
       !tab.pendingUrl &&
-      (!tab.active || key === emptyKey)
+      (!tab.active || isFolderPage(key))
     ) {
       close.push(id)
     } else if (binding.groupId !== ungrouped) {
@@ -178,9 +200,12 @@ export async function removeFolder(folder: Folder, bindings: Bindings) {
 }
 
 async function addTabs(folder: Folder, binding: Binding, keys: string[], windowId: number) {
+  const create = binding.groupId === ungrouped
+  const missing = keys.filter((key) => binding.tabs[key] == null)
+  if (!create && !missing.length) return
   const added: Record<string, number> = {}
   try {
-    for (const key of keys) {
+    for (const key of missing) {
       const tab = await browser.tabs.create({
         active: false,
         windowId,
@@ -189,15 +214,26 @@ async function addTabs(folder: Folder, binding: Binding, keys: string[], windowI
       if (tab.id == null) throw new Error('无法创建标签页')
       added[key] = tab.id
     }
-    const create = binding.groupId === ungrouped
-    const ids = create
-      ? [...Object.values(binding.tabs), ...Object.values(added)]
-      : Object.values(added)
-    binding.groupId = await browser.tabs.group({
+    const next = { ...binding.tabs, ...added }
+    const ids = Object.values(create ? next : added)
+    const groupId = await browser.tabs.group({
       tabIds: [ids[0]!, ...ids.slice(1)],
       ...(create ? { createProperties: { windowId } } : { groupId: binding.groupId }),
     })
-    Object.assign(binding.tabs, added)
+    // Never release an old tab based on the returned ID alone. A single
+    // ungrouped tab is recoverable below by adding the local overview.
+    const tabs = await browser.tabs.query({ windowId })
+    const membership = new Map(tabs.map((t) => [t.id, t.groupId]))
+    const single = create && ids.length === 1 && membership.get(ids[0]) === ungrouped
+    if (
+      !single &&
+      (groupId === ungrouped ||
+        (!create && groupId !== binding.groupId) ||
+        keys.some((key) => membership.get(next[key]) !== groupId))
+    )
+      throw new Error('未能将标签加入目录，请检查标签堆叠设置后重试')
+    binding.groupId = single ? ungrouped : groupId
+    binding.tabs = next
   } catch (error) {
     for (const [key, id] of Object.entries(added)) {
       const tab = await browser.tabs.get(id).catch(() => undefined)
@@ -209,8 +245,7 @@ async function addTabs(folder: Folder, binding: Binding, keys: string[], windowI
 }
 
 export async function renderGroup(folder: Folder, bindings: Bindings, windowId?: number) {
-  const rows = visible(folder)
-  const keys = rows.length ? rows.map((p) => p.id) : [emptyKey]
+  const prIds = visible(folder).map((p) => p.id)
   const binding: Binding = bindings[folder.id] ?? { groupId: ungrouped, tabs: {} }
   const group =
     binding.groupId !== ungrouped ? await browser.tabGroups.get(binding.groupId) : undefined
@@ -222,37 +257,56 @@ export async function renderGroup(folder: Folder, bindings: Bindings, windowId?:
     windowId ??
     (await browser.windows.getLastFocused({ windowTypes: ['normal'] })).id
   if (target == null || target < 0) throw new Error('请先打开一个普通浏览器窗口')
-  // Vivaldi returns a phantom group ID for one tab. Start with two whenever
-  // possible, and keep adding before removing so existing groups survive.
-  const missing = keys.filter((key) => binding.tabs[key] == null)
-  if (!group && (missing.length || loose.length > 1)) {
-    await addTabs(folder, binding, missing.splice(0, Math.max(0, 2 - loose.length)), target)
-    bindings[folder.id] = binding
-  }
-  for (const key of missing) await addTabs(folder, binding, [key], target)
+  // Plan both members before shrinking a stack. Removing its penultimate
+  // tab even briefly loses the stack's position and collapsed state.
+  if (prIds.length < 2) needsPair ??= await requiresPair(target, binding)
+  let keys = folderTabs(prIds, needsPair)
+  await addTabs(folder, binding, keys, target)
+  bindings[folder.id] = binding
   await release(
     folder,
     binding,
     Object.keys(binding.tabs).filter((key) => !keys.includes(key)),
   )
 
-  const ordered = keys.map((k) => binding.tabs[k]!)
   if (keys.length === 1) {
-    const tab = (await browser.tabs.query({ windowId: target })).find((t) => t.id === ordered[0])
+    const key = keys[0]!
+    const tab = (await browser.tabs.query({ windowId: target })).find(
+      (t) => t.id === binding.tabs[key],
+    )
     if (tab?.groupId === ungrouped) {
+      needsPair = true
       binding.groupId = ungrouped
-      folder.singleKey = keys[0]
+      folder.singleKey = key
       delete folder.groupTitle
-      return
+      keys = folderTabs(prIds, true)
+      await addTabs(folder, binding, keys, target)
     }
   }
   delete folder.singleKey
   const { groupId } = binding
-  const title = folder.config.name + ' (' + rows.length + ')'
+  const title = folder.config.name + ' (' + prIds.length + ')'
   folder.groupTitle = title
   await browser.tabGroups.update(groupId, { title, color: folder.config.color })
-  // Move only managed tabs, within the existing group. Preserve its position.
   const members = await browser.tabs.query({ groupId })
+  // Restored Vivaldi stacks can display internal URLs as the titles of
+  // sleeping tabs. Only wake this folder's two local pages, never GitHub.
+  if (binding.tabs[overviewKey] != null) {
+    for (const key of keys) {
+      const id = binding.tabs[key]!
+      const tab = members.find((t) => t.id === id)
+      if (
+        tab?.discarded &&
+        !tab.active &&
+        !tab.pendingUrl &&
+        tab.url === placeholder(folder.id, key) &&
+        tab.title === tab.url
+      )
+        await browser.tabs.reload(id)
+    }
+  }
+  // Move only managed tabs, within the existing group. Preserve its position.
+  const ordered = keys.map((k) => binding.tabs[k]!)
   const start = members[0]?.index
   if (start != null) {
     for (const [i, id] of ordered.entries()) {
