@@ -20,6 +20,7 @@ export const colors = {
 }
 export const sorts = { updated: '最近更新', created: '最近创建', repo: '仓库名称' }
 export const intervals = [1, 3, 5, 10, 15, 30, 60]
+export const overviewKey = 'folder'
 export type Relation = keyof typeof relations
 export interface Config {
   name: string

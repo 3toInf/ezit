@@ -1,5 +1,5 @@
 import { browser } from 'wxt/browser'
-import type { State } from '../../lib/model.ts'
+import { overviewKey, visible, type State } from '../../lib/model.ts'
 
 const [folderId, key] = location.hash.slice(1).split('/')
 const heading = document.querySelector('h1')!
@@ -14,6 +14,16 @@ async function update(state?: State) {
     return
   }
   const folder = state.folders.find((f) => f.id === folderId)
+  if (folder && key === overviewKey) {
+    const rows = visible(folder)
+    const lastSync = folder.lastSync
+      ? new Date(folder.lastSync).toLocaleString('zh-CN')
+      : '尚未同步'
+    document.title = folder.config.name + ' · ezit'
+    heading.textContent = folder.config.name
+    note.textContent = `可见 ${rows.length} 条 PR · 已隐藏 ${folder.hidden.length} 条 · 上次同步 ${lastSync}`
+    return
+  }
   const item = folder?.items.find((p) => p.id === key)
   if (item) {
     document.title =
@@ -34,7 +44,10 @@ async function update(state?: State) {
         : '暂无匹配的 PR'
       : '此条目已失效'
     note.textContent = empty
-      ? folder.config.name + ' · 点击 ezit 工具栏图标管理目录'
+      ? folder.config.name +
+        (folder.hidden.length
+          ? ' · 在 ezit 中选择「恢复隐藏」以重新显示 PR'
+          : ' · 点击 ezit 工具栏图标管理目录')
       : '请从 ezit 目录重新打开。'
   }
 }

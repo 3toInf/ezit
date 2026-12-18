@@ -4,7 +4,7 @@
 
 ezit is a browser extension that organizes open GitHub pull requests (PRs) into **Chrome tab groups** and **Vivaldi tab stacks**. Each folder has its own filters and refresh schedule. ezit syncs in the background using your existing GitHub.com session.
 
-Keep your own PRs in **My Pull Requests** and incoming review requests in **Needs Review**. Each match gets a local placeholder tab that loads GitHub only when you select it. If a PR stops matching, ezit leaves the opened page intact so you can finish a draft review.
+Keep your own PRs in **My Pull Requests** and incoming review requests in **Needs Review**. Each match gets a local placeholder that loads GitHub when its tab becomes active. If a PR stops matching, ezit leaves the opened page intact so you can finish a draft review.
 
 [Install](#install) · [Create a folder](#create-a-folder) · [Manage tabs](#manage-tabs) · [Privacy](#privacy) · [Troubleshooting](#troubleshooting) · [Development](#development)
 
@@ -71,11 +71,23 @@ Use **更多操作** (More actions) on a folder to sync, pause, resume, restore 
 | ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
 | Close a PR tab or move it out of its group | The PR stays hidden until it stops matching and later matches again. Choose **恢复隐藏** (Restore hidden) to bring it back sooner. |
 | Close the group or its last tab            | Sync pauses for that folder. Choose **恢复** (Resume) to restart it.                                                               |
-| Leave one PR in a Vivaldi stack            | Vivaldi shows a standalone tab. Sync continues and the stack returns when a second PR matches.                                     |
-| Change filters so no PRs match             | An empty folder keeps one local placeholder.                                                                                       |
 | Delete a folder                            | ezit removes unused placeholders and leaves opened pages available outside the group.                                              |
 
 Each folder stays in one regular browser window and works with horizontal or vertical tabs. Rename or recolor it in ezit so the extension can recognize it after a restart. ezit uses the saved group name together with placeholder identifiers or matching PR URLs. It recovers standalone tabs only from its own placeholders.
+
+### Why does an empty Vivaldi folder have two tabs?
+
+Vivaldi needs two tabs to keep a stack. ezit uses local pages to keep enabled folders visible through syncs and restarts. The number in the stack name counts visible PRs only.
+
+| Visible PRs | Example stack name | Tabs in Vivaldi                                                                      |
+| ----------- | ------------------ | ------------------------------------------------------------------------------------ |
+| 0           | Needs Review (0)   | Folder overview and a page explaining whether no PRs match or all matches are hidden |
+| 1           | Needs Review (1)   | PR and folder overview                                                               |
+| 2 or more   | Needs Review (2)   | One tab per visible PR                                                               |
+
+The overview shows the folder name, visible and hidden PR counts, and the last successful sync. Both local pages use cached data. If you close one, ezit restores it while the folder still needs it. To stop syncing, close the whole stack or choose **暂停** (Pause).
+
+Chrome keeps one local page in an empty group and one tab per visible PR otherwise.
 
 ## Privacy
 
